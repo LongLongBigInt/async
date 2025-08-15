@@ -1,0 +1,19 @@
+{
+    "name": "@longlongbigint/async",
+    "version": "0.2.0",
+    "description": "A simple generator-based async library",
+    "type": "module",
+    "files": [
+        "dist"
+    ],
+    "keywords": [
+        "async",
+        "coroutine"
+    ],
+    "main": "index.js",
+    "license": "MIT",
+    "publishConfig": {
+        "access": "public",
+        "registry": "https://registry.npmjs.org/"
+    }
+}
