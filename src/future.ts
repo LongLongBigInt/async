@@ -1,74 +1,56 @@
-type FutureStatus = "pending" | "settled" | "aborted";
-
-export interface FutureOptions {
-    name?: string;
-    mute?: boolean;
-    noncancellable?: boolean;
-}
 export interface Future<T> {
     readonly name: string;
     readonly status: FutureStatus;
-    subscribe(f: (value?: T, error?: unknown) => void): boolean;
-    cancel(message?: string, fallback?: T): boolean;
-    catch(fn: (err: unknown, fallback?: T) => T | Future<T>): Future<T>;
+    readonly cancelable: boolean;
+    mute: () => void;
+    subscribe: (f: Subscription<T>) => void;
+    cancel: (message?: string, value?: T) => boolean;
 }
+type FutureStatus = "pending" | "settled" | "aborted";
+type Subscription<T> = (value?: T, error?: unknown) => void;
+type CancelHandler<T> = (message?: string, fallback?: T) => T | void;
 
-export class FutureCancel extends Error {
-    name = "FutureCancel";
-}
+export class _Future<T> {
+    name: string;
+    value: T | undefined;
+    error: unknown;
+    cancelled = false;
+    status: FutureStatus = "pending";
+    handled: boolean;
+    cancelHandler: CancelHandler<T> | undefined;
+    subscriptions: Subscription<T>[] = [];
 
-export class UnhandleFutureAbortion extends Error {
-    name = "UnhandleFutureAbortion";
-}
-
-export function isFuture<T>(obj: any): obj is Future<T> {
-    return obj != null && typeof obj === "object" && obj instanceof _FutureWrapper;
-}
-
-class _Future<T> {
-    #value: T | undefined;
-    #error: unknown;
-    #status: FutureStatus = "pending";
-    #everCaught: boolean;
-    #cancelHandler: (() => T | void) | undefined;
-    #subscriptions: ((value?: T, error?: unknown) => void)[] = [];
-    #options: FutureOptions
-
-    get name() {
-        return this.#options.name || "[anonymous]"
-    }
-
-    get status() {
-        return this.#status
-    }
-    constructor(options: FutureOptions = {}) {
-        this.#options = options;
-        this.#everCaught = !!options.mute;
+    constructor(name?: string) {
+        this.name = name;
     }
 
     private triggerSubscriptions() {
-        for (const f of this.#subscriptions) {
-            f(this.#value, this.#error);
+        for (const f of this.subscriptions) {
+            f(this.value, this.error);
         }
-        this.#subscriptions.length = 0;
+        this.subscriptions.length = 0;
     }
 
     settle(data?: T) {
-        if (this.#status !== "pending")
+        if (this.status !== "pending")
             throw new Error("Settle finished future " + this.name);
-        this.#value = data;
-        this.#status = "settled";
+        this.value = data;
+        this.status = "settled";
         queueMicrotask(() => this.triggerSubscriptions());
     }
 
     abort(err?: unknown) {
-        if (this.#status !== "pending")
+        if (this.status !== "pending")
             throw new Error("Abort finished future " + this.name);
-        this.#error = err;
-        this.#status = "aborted";
+        if (err == null)
+            err = new Error;
+        this.error = err;
+        this.status = "aborted";
         queueMicrotask(() => {
-            if (this.#everCaught) {
+            if (this.handled) {
                 this.triggerSubscriptions();
+            } else if (typeof _globalHandler === "function") {
+                _globalHandler(err);
             } else {
                 throw new UnhandleFutureAbortion(
                     `Future ${this.name} aborted but not handled`,
@@ -78,109 +60,131 @@ class _Future<T> {
         });
     }
 
-    onCancel(f: () => T | void) {
-        if (this.#options.noncancellable)
-            throw new Error("Cannot add cancel handler to noncancellable future " + this.name);
-        if (this.#status !== "pending")
+    onCancel(f: CancelHandler<T>) {        
+        if (this.status !== "pending")
             throw new Error("Cannot add cancel handler to finished future " + this.name);
-        this.#cancelHandler = f;
+        this.cancelHandler = f;
     }
 
-    subscribe(f: (value?: T, error?: unknown) => void): boolean {
-        this.#everCaught = true;
-        if (this.#status !== "pending") {
-            queueMicrotask(() => f(this.#value, this.#error));
-            return true;
+    subscribe(f: Subscription<T>) {
+        this.handled = true;
+        if (this.status !== "pending") {
+            queueMicrotask(() => f(this.value, this.error));
+        } else {
+            this.subscriptions.push(f);
         }
-        this.#subscriptions.push(f);
-        return false;
     }
 
     cancel(message?: string, fallback?: T): boolean {
-        if (this.#status !== "pending" || this.#options.noncancellable)
+        if (this.status !== "pending" || typeof this.cancelHandler !== "function")
             return false;
-        this.#error = new FutureCancel(message);
-        this.#status = "aborted";
-        this.#value = fallback ?? (this.#cancelHandler?.() as T | undefined);
+        const e = new FutureCancel<T>(message);
+        e.fallback = fallback;
+        this.error = e;
+        this.status = "aborted";
+        this.cancelled = true;
+        const ret = this.cancelHandler?.(message, fallback) as T;
+        this.cancelHandler = undefined;
+        this.value = fallback ?? ret;
         queueMicrotask(() => this.triggerSubscriptions());
         return true;
     }
-
-    catch(fn: (err: unknown, fallback?: T) => T | Future<T>) {
-        const { future: successor, settle, abort } = createFuture({
-            name: `catch ${this.name}`,
-            mute: this.#options.mute,
-            noncancellable: this.#options.noncancellable
-        });
-        this.subscribe((value, err) => {
-            if (!err) {
-                settle(value);
-                return;
-            }
-            let ret: T | Future<T>;
-            try {
-                ret = fn(err, value);
-            } catch (e) {
-                abort(e);
-                return;
-            }
-            if (isFuture(ret)) {
-                ret.subscribe((v, e) => {
-                    if (e) {
-                        abort(e);
-                    } else {
-                        settle(v);
-                    }
-                });
-            } else {
-                settle(ret);
-            }
-        });
-        return successor;
-    }
+    
 }
 
-class _FutureWrapper<T> implements Future<T> {
+export class _FutureWrapper<T> implements Future<T> {
+    [Symbol.toStringTag] = "Future"
+
     #future: _Future<T>;
+
+    get name() { 
+        return this.#future.name || "[anonymous]"; 
+    }
+    get status() { 
+        return this.#future.status; 
+    }
+    get cancelable() { 
+        return typeof this.#future.cancelHandler === "function";
+    }
 
     constructor(internalFuture: _Future<T>) {
         this.#future = internalFuture;
     }
 
-    get name() { return this.#future.name; }
-    get status() { return this.#future.status; }
+    mute() {
+        this.#future.handled = true;
+    }
 
-    subscribe(f: (value?: T, error?: unknown) => void): boolean {
+    subscribe(f: Subscription<T>) {
         return this.#future.subscribe(f);
     }
 
     cancel(message?: string, fallback?: T): boolean {
         return this.#future.cancel(message, fallback);
     }
-
-    catch(fn: (err: unknown, fallback?: T) => any): Future<any> {
-        return this.#future.catch(fn);
-    }
 }
 
-export function createFuture<T>(options: FutureOptions = {}) {
-    const _future = new _Future<T>(options);
+export function settled<T>(value: T): Future<T> {
+    const _future = new _Future<T>;
+    _future.value = value;
+    _future.status = "settled";
+    return new _FutureWrapper(_future);
+}
+
+export function aborted<T>(error?: unknown): Future<T> {
+    const _future = new _Future<T>;
+    _future.error = error;
+    _future.status = "aborted";
+    return new _FutureWrapper(_future);
+}
+
+let _globalHandler: (error: unknown) => void;
+
+export function onUnhandledAbortion(fn: typeof _globalHandler) {
+    _globalHandler = fn;
+}
+
+export class FutureCancel<T> extends Error {
+    name = "FutureCancel";
+    fallback: T;
+}
+
+class UnhandleFutureAbortion extends Error {
+    name = "UnhandleFutureAbortion";
+}
+
+export function isFuture<T>(obj: any): obj is Future<T> {
+    return obj != null && typeof obj === "object" && obj instanceof _FutureWrapper;
+}
+
+/**
+ * Create a future object
+ * 
+ * @example
+ * function fread(fd, size, position = null) {
+    const { future, settle, abort } = createFuture("fread");
+    const data = Buffer.alloc(size);
+    read(fd, data, 0, size, position, (err, byteRead) => {
+        if (err) {
+            abort(new Error("fail to read file", { cause: err }));
+        } else {
+            settle({ byteRead, data });
+        }
+    }); 
+    return future;   
+ * }
+ */
+export function createFuture<T>(name?: string): {
+    future: Future<T>,
+    settle: (data?: T) => void,
+    abort: (error?: unknown) => void,
+    onCancel: (f: CancelHandler<T>) => void;
+} {
+    const _future = new _Future<T>(name);
     return {
         future: new _FutureWrapper<T>(_future),
         settle: _future.settle.bind(_future),
         abort: _future.abort.bind(_future),
         onCancel: _future.onCancel.bind(_future)
     };
-}
-
-export function settled<T>(value: T, name?: string) {
-    const { future, settle } = createFuture<T>({ name });
-    settle(value);
-    return future;
-}
-
-export function aborted<T>(error?: unknown, mute: boolean = false, name?: string) {
-    const { future, abort } = createFuture<T>({ name, mute });
-    abort(error);
-    return future;
 }

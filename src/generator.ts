@@ -1,132 +1,211 @@
-import { type Future, createFuture, isFuture, settled } from "./future.ts"
-import { type G1, type G2, type Options } from "./async.ts";
+import { type Future, _Future, _FutureWrapper, aborted, settled } from "./future.ts";
+import type { RunnerOptions, Result, Yieldable } from "./task.ts";
+import { F_TRY, F_GUARD, F_EMIT, yieldableToFuture } from "./task.ts";
 
-const _stopper = Symbol("stopper");
-type Stopper<T> = { 
-    value: T
-}
-export function stopped<T>(value: T) {
-    const stopper = { value };
-    Object.defineProperty(stopper, _stopper, {
-        value: true,
-        enumerable: false
+const _value = Symbol("value yield");
+interface Emitter<T> {}
+export function emit<T>(value: T): Emitter<T> {
+    return Object.create(null, {
+        [_value]: { enumerable: false, value }
     });
-    return stopper;
 }
-function isStopper<T>(x: any): x is Stopper<T> {
-    return x != null && typeof x === "object" && Reflect.has(x, _stopper);
+function isEmitter<T>(value: any): value is Emitter<T> {
+    return value && typeof value === 'object' && Reflect.has(value, _value);
 }
-export function genAsync<T, R, Args extends unknown[]>(
-    fn: (...args: Args) => (G1<T, R> | G2<T, R>),
-    options: Options & { args?: Args } = {}
-) {
-    const { args, thisArg, noncancellable, mute, errorAsValue } = options;
-    let name = options.name || fn.name || "anonymous";
-    let status: "BEFORE_START" | "RUNNING" | "YIELD" | "END" | "ERROR" = "BEFORE_START";
-    let current: ReturnType<typeof createFuture<IteratorResult<T>>>;
-    let cancelled = false;
-    let currentTask: Future<T> | undefined;
-    let generator = fn.call(thisArg ?? this, ...(args ?? []));
-    function handleCancel() {
-        status = "END";
-        cancelled = true;
-        currentTask?.cancel();
+
+export interface IAsyncGenerator<TEmit, TReturn, TNext> {
+    next(value?: TNext): Future<IteratorResult<TEmit, TReturn>>;
+    throw(e: unknown): Future<IteratorResult<TEmit, TReturn>>;
+    return(ret: TReturn): Future<IteratorResult<TEmit, TReturn>>;
+}
+
+export type Gen<TEmit, TReturn, TNext, TFuture> = Generator<
+    Yieldable<TFuture> | Emitter<TEmit>, 
+    TReturn, 
+    TNext | TFuture | Result<TFuture>
+>;
+
+export class AsyncGenerator<TEmit, TReturn, TNext, TFuture> 
+    implements IAsyncGenerator<TEmit, TReturn, TNext> 
+{
+    [Symbol.toStringTag] = "AsyncGenerator"
+    #status: "suspended" | "running" | "closed" = "suspended"
+    #queue: [
+        _Future<IteratorResult<TEmit, TReturn>>, 
+        TNext | TReturn | unknown, 
+        "next" | "return" | "throw"
+    ][] = []
+    #currentTask?: Future<TFuture>
+    #currentFlags = 0
+    #generator: Gen<TEmit, TReturn, TNext, TFuture>
+    #cancelled = false
+    #options: RunnerOptions
+
+    constructor(
+        generator: Gen<TEmit, TReturn, TNext, TFuture>, 
+        options: RunnerOptions = {}
+    ) {
+        this.#generator = generator;
+        this.#options = options;
     }
-    function next(value?: T, error?: unknown) {
-        current = createFuture({ 
-            name: `Generator[${name}].${error ? "throw" : "next"}`,
-            noncancellable,
-            mute
-        });
-        if (!noncancellable) 
-            current.onCancel(handleCancel);
-        status = "RUNNING";
-        step(value, error);        
-        return current.future;
+
+    #shift() {
+        console.assert(this.#queue.length > 0);
+        return this.#queue.shift()[0];
     }
-    function step(data?: T, error?: unknown) {
-        // if cancelled, G will return at next possible moment
-        if (cancelled) {
-            generator.return(undefined!);
-            return;
+
+    #cancel() {
+        this.#cancelled = true;
+        (this.#currentFlags & F_GUARD) || this.#currentTask?.cancel();
+        this.#close();
+    }
+
+    #checkCancel() {
+        if (!this.#cancelled) return false;
+        this.#generator.return(undefined);
+        return true
+    }
+
+    #close() {
+        this.#queue.forEach(([future]) => future.settle({ done: true, value: undefined }));
+        this.#queue.length = 0;
+        this.#status = "closed";
+    }
+
+    #yield(value: TEmit) {
+        this.#currentTask = undefined;
+        this.#shift().settle({ done: false, value });
+        if (this.#queue.length) {
+            this.#step();
+        } else {
+            this.#status = "suspended";
         }
-        let ret: ReturnType<typeof generator.next>;
+    }
+
+    #step() {
+        const [, value, op] = this.#queue[0];
+        switch (op) {
+            case "next": this.#_step(value as TNext); break;
+            case "throw": this.#_step(undefined, value); break;
+            case "return": 
+                this.#generator.return(value as TReturn);
+                this.#shift().settle({ done: true, value: value as TReturn });
+                this.#close(); break;
+        }
+    }
+
+    #_step(data?: TNext | TFuture, error?: unknown) { 
         try {
-            if (errorAsValue) {
-                ret = generator.next([data, error]);
+            if (this.#currentTask && (this.#currentFlags & F_TRY)) {
+                var { value, done } = this.#generator.next([data, error] as Result<TFuture>);
             } else {
-                ret = error ? generator.throw(error) : generator.next(data!);
+                var { value, done } = error == null 
+                    ? this.#generator.next(data as TFuture | TNext) 
+                    : this.#generator.throw(error);
             }
         } catch (e: unknown) {
-            status = "ERROR";
-            current.abort(e);
+            this.#shift().abort(e);
+            this.#close();
             return;
         }
-        if (cancelled) {
-            if (isFuture(ret.value)) {
-                if (ret.value.status === "aborted") {
-                    ret.value.onFinish(() => {});
-                }
-                ret.value.cancel();
-            }
-            generator.return(undefined!);
-        } else if (ret.done) {
-            current.settle({ value: ret.value, done: true });
-        } else if (isStopper<T>(ret.value)) {
-            status = "YIELD";
-            const { value } = ret.value;
-            current.settle({ value, done: false });
-        } else {
-            currentTask = (isFuture(ret.value) ? ret.value : settled(ret.value)) as Future<T>;
-            currentTask.subscribe(step);
+        if (done) {
+            if (this.#checkCancel()) return;
+            this.#shift().settle({ done, value: value as TReturn });
+            this.#close();
+            return;
         }
-    };
-    return {
-        get status() {
-            return status;
-        },
-        next(value: T) {
-            switch (status) {
-                case "BEFORE_START":
-                case "YIELD":
-                    return next(value);
-                case "RUNNING":
-                    status = "ERROR";
-                    throw new TypeError("Generator is already running");
-                case "ERROR":
-                case "END":
-                    return settled({ value: undefined, done: true });
+        if (isEmitter(value)) {
+            if (this.#checkCancel()) return;
+            this.#yield(value[_value]);
+            return;
+        }
+        [this.#currentTask, this.#currentFlags] = yieldableToFuture(value as Yieldable<TFuture>);
+        if (this.#checkCancel()) {
+            switch (this.#currentTask.status) {
+                case "pending": 
+                    (this.#currentFlags & F_GUARD) || this.#currentTask.cancel();
+                    break;
+                case "aborted":
+                    this.#currentTask.mute();
             }
-        },
-        throw(e: any) {
-            switch (status) {
-                case "BEFORE_START":
-                case "ERROR":
-                case "END":
-                    status = "ERROR";
-                    throw e;
-                case "RUNNING":
-                    status = "ERROR";
-                    throw new TypeError("Generator is already running");
-                case "YIELD":
-                    return next(undefined, e);
+            return;
+        }
+        this.#currentTask.subscribe((v, e) => {
+            if (this.#checkCancel()) return;
+            if (this.#currentFlags & F_EMIT) {
+                this.#yield(v as unknown as TEmit);
+            } else {
+                this.#_step(v, e);
             }
-        },
-        // return at next possible point
-        // this method return a future to align with JavaScript behaviour
-        return(ret: R) {
-            switch (status) {
-                case "RUNNING":
-                    status = "ERROR";
-                    throw new TypeError("Generator is already running");
-                case "YIELD":
-                    generator.return(ret);
-                case "END":
-                case "BEFORE_START":
-                    status = "END"; // gothrough
-                case "ERROR":
-                    return settled({ value: ret, done: true });
-            }
-        },
+        });
     }
+
+    #_next(op: keyof IAsyncGenerator<TEmit, TReturn, TNext>, value: unknown)
+        : Future<IteratorResult<TEmit, TReturn>> {
+        switch (this.#status) {
+            case "closed":
+                return op === "throw" ? aborted(value) : settled({ done: true, value: undefined });                
+            case "suspended":
+                if (!this.#queue.length) {
+                    queueMicrotask(() => { 
+                        if (this.#cancelled) return;
+                        this.#status = "running";
+                        this.#step();
+                    });
+                } // fallthrough
+            case "running":
+                const _future = new _Future<IteratorResult<TEmit, TReturn>>(
+                    `${this.#options.name || "generator"}.${op}`);
+                // if (!this.#options.noncancellable) {
+                    _future.onCancel(() => this.#cancel());
+                // }
+                this.#queue.push([_future, value, op]);
+                return new _FutureWrapper(_future);
+        }
+    }
+
+    next(value?: TNext) {
+        return this.#_next("next", value);
+    }
+
+    throw(error?: unknown) {
+        return this.#_next("throw", error ?? new Error("generator throw"));
+    }
+
+    return(value?: TReturn) {
+        return this.#_next("return", value);
+    }
+}
+
+/**
+ * Create an async generator
+ * 
+ * @example
+ * function* helper(para) {
+ *   while (para.hasNextLine()) {
+ *     const buf = yield para.nextLine();
+ *     yield emit(buf.toString());
+ *   }
+ * }
+ * 
+ * function* readByLine(article) {
+ *   for (const para of article) {
+ *     console.log("reading", para.name);
+ *     yield* helper(para);
+ *   }
+ * }
+ * 
+ * run(function*() {
+ *   const g = gen(readByLine, articleObj);
+ *   while (true) {
+ *      const { done, value } = yield g.next();
+ *      if (done) break;
+ *      console.log(value);
+ *   }
+ * })
+ */
+export function gen<Args extends unknown[], TEmit, TReturn, TNext, TFuture>(
+    f: (...args: Args) => Gen<TEmit, TReturn, TNext, TFuture>, ...args: Args
+) {
+    return new AsyncGenerator(f(...args), { name: f.name });    
 }

@@ -1,19 +1,38 @@
 {
     "name": "@longlongbigint/async",
-    "version": "0.2.0",
-    "description": "A simple generator-based async library",
+    "version": "0.3.2",
+    "description": "A simple generator-based async library, inspired by Python's asyncio",
+    "repository": {
+        "url": "https://github.com/LongLongBigInt/async"
+    },
     "type": "module",
+    "exports": {
+        ".": {
+            "import": "./dist/index.js",
+            "require": "./dist/index.cjs"
+        }
+    },
+    "types": "./dist/index.d.ts",
+    "unpkg": "./dist/index.global.js",
+    "jsdelivr": "./dist/index.global.js",
+    "browser": "./dist/index.global.js",
     "files": [
         "dist"
     ],
     "keywords": [
         "async",
-        "coroutine"
+        "coroutine",
+        "control flow"
     ],
-    "main": "index.js",
     "license": "MIT",
     "publishConfig": {
         "access": "public",
         "registry": "https://registry.npmjs.org/"
+    },
+    "scripts": {
+        "bundle": "npx rollup -c"
+    },
+    "devDependencies": {
+        "benchmark": "^2.1.4"
     }
 }

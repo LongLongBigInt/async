@@ -1,0 +1,31 @@
+## v0.3.2
+- future: `ParallelRunner` class
+- remove `noncancellable` option in runner
+- rename `runAsync` to `run`
+- rename `genAsync` to `gen`
+
+## v0.3.0
+- feature: generators are now yieldable in runner
+- feature: runner flags
+- feature: `onUnhandledAbortion` for user-defined abort handler
+- remove `future.catch`
+- remove `errorAsValue` option in runner
+- yielding immediate value no longer support in runner. use `settled` or `aborted` instead
+
+## v0.2.3
+- add `future.mute`
+- better typing support
+- rename `stopper` to `emit`
+- specialized api for global module
+
+## v0.2.1
+- type support
+
+## v0.2.0
+- support async iterator: using `genAsync`
+- add `future.catch`
+- fix: scriptions now trigger at the next tick after finish
+- refactor `createFuture` to class-based inplement
+- rename `onFinish` to `subscribe`
+- rename `asyncronize` to `async`
+- remove `retries` and `onRetry` property in runAsync options
