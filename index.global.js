@@ -1,4 +1,4 @@
-import { aborted, createFuture, delay, emit, F_EMIT, F_GUARD, F_TRY, gen, ParallelRunner, run, settled, timeout } from "./index.ts"
+import { aborted, createFuture, delay, emit, F_GUARD, F_TRY, FutureCancel, gen, onUnhandledAbortion, ParallelRunner, run, settled, timeout } from "./index.ts"
 
 globalThis.async = {
     future: createFuture,
@@ -10,5 +10,7 @@ globalThis.async = {
     emit,
     delay,
     timeout,
-    F_EMIT, F_GUARD, F_TRY
+    FutureCancel,
+    catch: onUnhandledAbortion,
+    F_GUARD, F_TRY
 };

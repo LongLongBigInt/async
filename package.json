@@ -1,6 +1,6 @@
 {
     "name": "@longlongbigint/async",
-    "version": "0.3.2",
+    "version": "0.3.3",
     "description": "A simple generator-based async library, inspired by Python's asyncio",
     "repository": {
         "url": "https://github.com/LongLongBigInt/async"
@@ -22,7 +22,7 @@
     "keywords": [
         "async",
         "coroutine",
-        "control flow"
+        "control-flow"
     ],
     "license": "MIT",
     "publishConfig": {
@@ -33,6 +33,9 @@
         "bundle": "npx rollup -c"
     },
     "devDependencies": {
-        "benchmark": "^2.1.4"
+        "@rollup/plugin-terser": "^0.4.4",
+        "@rollup/plugin-typescript": "^12.1.4",
+        "rollup": "^4.50.1",
+        "rollup-plugin-dts": "^6.2.3"
     }
 }

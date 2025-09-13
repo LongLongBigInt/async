@@ -33,6 +33,11 @@ interface RunnerOptions {
     name?: string
 }
 
+const cancelWarning = "The whole task is cancelled, " + 
+    "but cleanup code use `yield` to perform async task or emit values. " + 
+    "It will be ignored, keeping coroutine never closed. " +
+    "Try use `F_GUARD` flag to save important task, or make it disposable.";
+
 class _Task<T, R> extends _Future<T> {
     generator: Co<T, R>
     currentTask?: Future<T>
@@ -49,7 +54,8 @@ class _Task<T, R> extends _Future<T> {
 
     checkCancel() {
         if (!this.cancelled) return false;
-        this.generator.return(undefined!);
+        const { done } = this.generator.return(undefined!);
+        if (!done) console.warn(cancelWarning);
         return true;
     }
 
@@ -63,18 +69,18 @@ class _Task<T, R> extends _Future<T> {
                     this.generator.next(data) : this.generator.throw(error);
             }
         } catch (e: unknown) {
-            this.abort(e);
+            this.checkCancel() || this.abort(e);
             return;
         }
         if (done) {
-            if (this.checkCancel()) return;
-            this.settle(value as T);
+            this.checkCancel() || this.settle(value as T);
             return;
         }
         [this.currentTask, this.currentFlags] = yieldableToFuture(value as Yieldable<T>);
         if (this.checkCancel()) {
             this.currentTask.mute();
             this.cancelHandler();
+            return;
         }
         this.currentTask.subscribe(this.step.bind(this));
     }
@@ -112,7 +118,8 @@ function run<T, R = void>(
     if (typeof runnable === "function") {
         options.name ??= runnable.name;
         runnable = runnable.call(options.thisArg ?? this);
-    } else if (isGeneratorObject(runnable)) {
+    }
+    if (isGeneratorObject(runnable)) {
         // @ts-ignore
         return new _FutureWrapper<R>(new _Task(runnable, options));
     } else {
@@ -122,8 +129,8 @@ function run<T, R = void>(
 
 export const 
     F_TRY = 1, 
-    F_GUARD = 1 << 1, 
-    F_EMIT = 1 << 2;
+    F_GUARD = 1 << 1
+    // F_EMIT = 1 << 2;
 export type {
     Result,
     FutureCompatible,
@@ -134,6 +141,7 @@ export type {
 }
 export {
     _Task, 
+    cancelWarning,
     run,
     futureCompatibleToFuture, 
     yieldableToFuture,

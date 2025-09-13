@@ -1,6 +1,6 @@
 import { type Future, _Future, _FutureWrapper, aborted, settled } from "./future.ts";
 import type { RunnerOptions, Result, Yieldable } from "./task.ts";
-import { F_TRY, F_GUARD, F_EMIT, yieldableToFuture } from "./task.ts";
+import { F_TRY, F_GUARD, yieldableToFuture, cancelWarning } from "./task.ts";
 
 const _value = Symbol("value yield");
 interface Emitter<T> {}
@@ -62,18 +62,19 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
 
     #checkCancel() {
         if (!this.#cancelled) return false;
-        this.#generator.return(undefined);
-        return true
+        const { done } = this.#generator.return(undefined);
+        if (!done) console.warn(cancelWarning);
+        return true;
     }
 
     #close() {
-        this.#queue.forEach(([future]) => future.settle({ done: true, value: undefined }));
+        this.#queue.forEach(([future]) => 
+            future.cancelled || future.settle({ done: true, value: undefined }));
         this.#queue.length = 0;
         this.#status = "closed";
     }
 
     #yield(value: TEmit) {
-        this.#currentTask = undefined;
         this.#shift().settle({ done: false, value });
         if (this.#queue.length) {
             this.#step();
@@ -83,20 +84,22 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
     }
 
     #step() {
-        const [, value, op] = this.#queue[0];
+        const [fut, value, op] = this.#queue[0];
+        if (fut.cancelled) this.#cancel();
         switch (op) {
             case "next": this.#_step(value as TNext); break;
             case "throw": this.#_step(undefined, value); break;
-            case "return": 
-                this.#generator.return(value as TReturn);
-                this.#shift().settle({ done: true, value: value as TReturn });
-                this.#close(); break;
+            case "return": this.#_step(value as TReturn, undefined, true); break;
         }
     }
 
-    #_step(data?: TNext | TFuture, error?: unknown) { 
+    #_step(data?: TNext | TFuture | TReturn, error?: unknown, ret = false) { 
+        const taskDriven = !!this.#currentTask;
+        this.#currentTask = undefined;
         try {
-            if (this.#currentTask && (this.#currentFlags & F_TRY)) {
+            if (ret) {
+                var { value, done } = this.#generator.return(data as TReturn); 
+            } else if (taskDriven && (this.#currentFlags & F_TRY)) {
                 var { value, done } = this.#generator.next([data, error] as Result<TFuture>);
             } else {
                 var { value, done } = error == null 
@@ -104,6 +107,7 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
                     : this.#generator.throw(error);
             }
         } catch (e: unknown) {
+            if (this.#checkCancel()) return;
             this.#shift().abort(e);
             this.#close();
             return;
@@ -121,22 +125,23 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
         }
         [this.#currentTask, this.#currentFlags] = yieldableToFuture(value as Yieldable<TFuture>);
         if (this.#checkCancel()) {
-            switch (this.#currentTask.status) {
-                case "pending": 
-                    (this.#currentFlags & F_GUARD) || this.#currentTask.cancel();
-                    break;
-                case "aborted":
-                    this.#currentTask.mute();
-            }
+            this.#currentTask.mute();
+            (this.#currentFlags & F_GUARD) || this.#currentTask.cancel();
             return;
         }
         this.#currentTask.subscribe((v, e) => {
             if (this.#checkCancel()) return;
-            if (this.#currentFlags & F_EMIT) {
-                this.#yield(v as unknown as TEmit);
-            } else {
+            // if (this.#currentFlags & F_EMIT) {
+            //     if (this.#currentFlags & F_TRY)
+            //         // @ts-ignore
+            //         this.#yield([v, e]);
+            //     else if (e != null)
+            //         this.#shift().abort(e);
+            //     // @ts-ignore
+            //     else this.#yield(v);
+            // } else {
                 this.#_step(v, e);
-            }
+            // }
         });
     }
 
@@ -157,7 +162,9 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
                 const _future = new _Future<IteratorResult<TEmit, TReturn>>(
                     `${this.#options.name || "generator"}.${op}`);
                 // if (!this.#options.noncancellable) {
-                    _future.onCancel(() => this.#cancel());
+                _future.onCancel(() => {
+                    if (_future === this.#queue[0]?.[0]) this.#cancel();
+                });
                 // }
                 this.#queue.push([_future, value, op]);
                 return new _FutureWrapper(_future);
@@ -169,7 +176,7 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
     }
 
     throw(error?: unknown) {
-        return this.#_next("throw", error ?? new Error("generator throw"));
+        return this.#_next("throw", error ?? new Error);
     }
 
     return(value?: TReturn) {
@@ -209,3 +216,4 @@ export function gen<Args extends unknown[], TEmit, TReturn, TNext, TFuture>(
 ) {
     return new AsyncGenerator(f(...args), { name: f.name });    
 }
+

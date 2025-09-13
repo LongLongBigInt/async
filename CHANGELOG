@@ -1,3 +1,7 @@
+## v0.3.3
+- remove: runner flag `F_EMIT`
+- fix bugs
+
 ## v0.3.2
 - future: `ParallelRunner` class
 - remove `noncancellable` option in runner
