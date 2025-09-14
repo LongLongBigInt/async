@@ -1,9 +1,10 @@
 {
     "name": "@longlongbigint/async",
-    "version": "0.3.3",
+    "version": "0.3.4",
     "description": "A simple generator-based async library, inspired by Python's asyncio",
     "repository": {
-        "url": "https://github.com/LongLongBigInt/async"
+        "type": "git",
+        "url": "https://github.com/LongLongBigInt/async.git"
     },
     "type": "module",
     "exports": {
@@ -35,6 +36,7 @@
     "devDependencies": {
         "@rollup/plugin-terser": "^0.4.4",
         "@rollup/plugin-typescript": "^12.1.4",
+        "@types/node": "^24.3.3",
         "rollup": "^4.50.1",
         "rollup-plugin-dts": "^6.2.3",
         "tslib": "^2.8.1"

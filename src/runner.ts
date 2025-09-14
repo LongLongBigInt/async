@@ -5,12 +5,39 @@ import { futureCompatibleToFuture } from "./task.ts";
 
 type OrderType = "finished" | "settled" | "aborted";
 export type ParallelRunnerResult<T> = [number, T, unknown][];
+
+/**
+ * Manage a collection of async operations
+ * @example
+    function* createTask(id) {
+        const time = Math.random() * 2000;
+        yield delay(time);
+        if (Math.random() < 0.5) {
+            return { id, data: Math.random(), time };
+        }
+        throw new Error(`task ${id} failed`);
+    }
+    const tasks = Array.from({length: 10}, (_, i) => i).map(createTask);
+    const runner = new ParallelRunner(tasks);
+    function* main() {
+        for (let res of runner) {
+            const [value, _] = yield [res, F_TRY];
+            if (value.data > 0.5) {
+                console.log("first greater than 0.5", value);
+                break;
+            };
+        }
+        console.log("task 4 result:", yield [runner.futures[4], F_TRY]);
+        console.log("all result:", yield runner.result());
+    }
+    await run(main);
+ */
 export class ParallelRunner<T> implements Iterable<Future<T>> {
     futures: readonly Future<T>[]
     finished: number[] = []
     settled: number[] = []
     aborted: number[] = []
-    #queue: [OrderType, number, _Future<T>][] = []
+    #requestQueue: [OrderType, number, _Future<T>][] = []
     #results: ParallelRunnerResult<T>
     #ntotal: number
 
@@ -29,34 +56,23 @@ export class ParallelRunner<T> implements Iterable<Future<T>> {
 
     result() {
         if (this.#ntotal === 0) return settled([]);
-        const future = new _Future<ParallelRunnerResult<T>>("runner.result");
-        this.nth("finished", -1).subscribe(() => {
-            future.settle([...this.#results]);
-        });
-        return new _FutureWrapper(future);
+        const cb = () => [...this.#results];
+        return this.nth("finished", -1).then(cb, cb, { name: "runner.result" });
     }
 
     values() {
         if (this.#ntotal === 0) return settled([]);
-        const future = new _Future<T[]>("runner.values");
-        this.nth("aborted", 0).subscribe((v, e) => {
-            if (e != null) future.abort(e);
-            else future.settle(this.#results.map(([,res]) => res));
-        });
-        return new _FutureWrapper(future);
+        const cb = () => this.#results.map(([,res]) => res)
+        return this.nth("aborted", 0).then(cb, undefined, { name: "runner.values" });
     }
 
     anyValue() {
         if (this.#ntotal === 0) return settled([]);
-        const future = new _Future<T>("runner.anyValue");
-        this.nth("settled", 0).subscribe((v, e) => {
-            if (e == null) future.settle(v);
-            else future.abort(this.#results.map(([,,err]) => err));
-        });
-        return new _FutureWrapper(future);       
+        const cb = () => this.#results.map(([,,err]) => err);
+        return this.nth("settled", 0).then(undefined, cb, { name: "runner.anyValue" });    
     }
 
-    #handleQueueItem([type, order, future]: [OrderType, number, _Future<T>]): boolean {
+    #handleRequest([type, order, future]: [OrderType, number, _Future<T>]): boolean {
         if (order < this[type].length) {
             const [, res, err] = this.#results[this[type][order]];
             err == null ? future.settle(res) : future.abort(err);
@@ -77,8 +93,12 @@ export class ParallelRunner<T> implements Iterable<Future<T>> {
         if (order < 0 || order >= this.#ntotal) throw new RangeError;
         const fut = new _Future<T>(`runner.nth(${order + 1}, ${type})`);
         const item = [type, order, fut] as [OrderType, number, _Future<T>];
-        if (this.#handleQueueItem(item)) {
-            this.#queue.push(item);
+        if (this.#handleRequest(item)) {
+            this.#requestQueue.push(item);
+            fut.cancelHandler = () => {
+                const idx = this.#requestQueue.indexOf(item)
+                if (idx >= 0) this.#requestQueue.splice(idx, 1)
+            }
         }
         return new _FutureWrapper(fut);
     }
@@ -87,7 +107,7 @@ export class ParallelRunner<T> implements Iterable<Future<T>> {
         const n = this.finished.push(idx);
         this[error == null ? "settled" : "aborted"].push(idx);
         this.#results[idx] = [n - 1, value, error];
-        this.#queue = this.#queue.filter(x => this.#handleQueueItem(x));
+        this.#requestQueue = this.#requestQueue.filter(x => this.#handleRequest(x));
     }
 
     [Symbol.iterator]() {
@@ -97,6 +117,16 @@ export class ParallelRunner<T> implements Iterable<Future<T>> {
             next: () => idx < runner.#ntotal
                 ? { done: false, value: runner.nth("finished", idx++) }
                 : { done: true, value: undefined }
+        }
+    }
+
+    [Symbol.asyncIterator]() {
+        let idx = 0;
+        let runner = this;
+        return {
+            next: () => idx < runner.#ntotal
+                ? runner.nth("finished", idx++).then(value => ({ value, done: false }))
+                : settled({ done: true, value: undefined })
         }
     }
 }

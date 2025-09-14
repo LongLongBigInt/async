@@ -3,7 +3,7 @@ import type { RunnerOptions, Result, Yieldable } from "./task.ts";
 import { F_TRY, F_GUARD, yieldableToFuture, cancelWarning } from "./task.ts";
 
 const _value = Symbol("value yield");
-interface Emitter<T> {}
+interface Emitter<_T> {}
 export function emit<T>(value: T): Emitter<T> {
     return Object.create(null, {
         [_value]: { enumerable: false, value }
@@ -47,6 +47,10 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
     ) {
         this.#generator = generator;
         this.#options = options;
+    }
+
+    [Symbol.asyncIterator]() {
+        return this;
     }
 
     #shift() {
@@ -131,17 +135,7 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
         }
         this.#currentTask.subscribe((v, e) => {
             if (this.#checkCancel()) return;
-            // if (this.#currentFlags & F_EMIT) {
-            //     if (this.#currentFlags & F_TRY)
-            //         // @ts-ignore
-            //         this.#yield([v, e]);
-            //     else if (e != null)
-            //         this.#shift().abort(e);
-            //     // @ts-ignore
-            //     else this.#yield(v);
-            // } else {
-                this.#_step(v, e);
-            // }
+            this.#_step(v, e);
         });
     }
 
@@ -162,9 +156,9 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
                 const _future = new _Future<IteratorResult<TEmit, TReturn>>(
                     `${this.#options.name || "generator"}.${op}`);
                 // if (!this.#options.noncancellable) {
-                _future.onCancel(() => {
+                _future.cancelHandler = () => {
                     if (_future === this.#queue[0]?.[0]) this.#cancel();
-                });
+                };
                 // }
                 this.#queue.push([_future, value, op]);
                 return new _FutureWrapper(_future);
@@ -188,28 +182,14 @@ export class AsyncGenerator<TEmit, TReturn, TNext, TFuture>
  * Create an async generator
  * 
  * @example
- * function* helper(para) {
- *   while (para.hasNextLine()) {
- *     const buf = yield para.nextLine();
- *     yield emit(buf.toString());
- *   }
- * }
- * 
- * function* readByLine(article) {
- *   for (const para of article) {
- *     console.log("reading", para.name);
- *     yield* helper(para);
- *   }
- * }
- * 
- * run(function*() {
- *   const g = gen(readByLine, articleObj);
- *   while (true) {
- *      const { done, value } = yield g.next();
- *      if (done) break;
- *      console.log(value);
- *   }
- * })
+    function* seq(n) {
+        for (let index = 0; index < n; index++) {
+            yield delay(500);
+            yield emit(index);
+        }
+    }
+    const arr = Array.fromAsync(gen(seq, 3));
+    console.log(await arr); // [0, 1, 2]
  */
 export function gen<Args extends unknown[], TEmit, TReturn, TNext, TFuture>(
     f: (...args: Args) => Gen<TEmit, TReturn, TNext, TFuture>, ...args: Args

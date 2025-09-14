@@ -5,16 +5,21 @@ type FutureCompatible<T> = Future<T> | Generator<FutureCompatible<any>, T, any>;
 type WithFlags<T> = [FutureCompatible<T>, number];
 type Yieldable<T> = FutureCompatible<T> | WithFlags<T>;
 type Co<T, R> = Generator<Yieldable<T>, R, T | Result<T>>;
+type Fn<Args extends unknown[], Ret> = (...args: Args) => Ret | FutureCompatible<Ret>
 
 function isGeneratorObject<T>(x: any): x is Generator<any, T, any> {
     return Object.prototype.toString.call(x) === "[object Generator]";
 }
 
+function generatorToFuture<T>(gen: Generator<any, T, any>): Future<T> {
+    return new _FutureWrapper<T>(new _Task(gen));
+}
+
 function futureCompatibleToFuture<T>(x: FutureCompatible<T>) {
-    if (isFuture(x)) { 
-        return x; 
+    if (isFuture(x)) {
+        return x;
     } else if (isGeneratorObject<T>(x)) {
-        return new _FutureWrapper<T>(new _Task(x));
+        return generatorToFuture(x);
     } else {
         throw new TypeError;
     }
@@ -24,17 +29,72 @@ function yieldableToFuture<T>(x: Yieldable<T>) {
     let flags = 0;
     if (Array.isArray(x)) {
         [x, flags] = x;
-    } 
+    }
     x = futureCompatibleToFuture(x);
     return [x, flags] as const;
-} 
+}
+
+_FutureWrapper.prototype.then = function then<T, R>(
+    this: _FutureWrapper<T>,
+    onSuccess?: Fn<[T], R>,
+    onFailure?: Fn<[unknown], R>,
+    options: { cascade?: boolean, name?: string } = {}
+) {
+    const future = new _Future<R>(options.name || `${this.name}.then`);
+    let cancelled = false;
+    function bindCancel(x: Future<unknown>) {
+        future.cancelHandler = x.cancelable
+            ? options.cascade === false
+                ? () => { }
+                : (msg) => { cancelled = x.cancel(msg) }
+            : undefined
+    }
+    function helper(fn: Fn<[unknown], R>, arg: unknown) {
+        try {
+            var ret = fn(arg);
+        } catch (e) {
+            future.abort(e);
+            return;
+        }
+        if (isGeneratorObject<R>(ret)) {
+            ret = generatorToFuture(ret);
+        }
+        if (isFuture<R>(ret)) {
+            bindCancel(ret);
+            ret.subscribe((v, e) => {
+                if (cancelled) return;
+                e == null ? future.settle(v) : future.abort(e);
+            })
+        } else {
+            future.settle(ret)
+        }
+    }
+    this.subscribe((v, e) => {
+        if (cancelled) return;
+        if (e == null) {
+            if (typeof onSuccess !== "function") {
+                future.settle(v as unknown as R);
+            } else {
+                helper(onSuccess, v);
+            }
+        } else {
+            if (typeof onFailure !== "function") {
+                future.abort(e);
+            } else {
+                helper(onFailure, e);
+            }
+        }
+    });
+    bindCancel(this);
+    return new _FutureWrapper(future);
+}
 
 interface RunnerOptions {
     name?: string
 }
 
-const cancelWarning = "The whole task is cancelled, " + 
-    "but cleanup code use `yield` to perform async task or emit values. " + 
+const cancelWarning = "The whole task is cancelled, " +
+    "but cleanup code use `yield` to perform async task or emit values. " +
     "It will be ignored, keeping coroutine never closed. " +
     "Try use `F_GUARD` flag to save important task, or make it disposable.";
 
@@ -65,7 +125,7 @@ class _Task<T, R> extends _Future<T> {
             if (this.currentFlags & F_TRY) {
                 var { value, done } = this.generator.next([data, error]);
             } else {
-                var { value, done } = error == null ? 
+                var { value, done } = error == null ?
                     this.generator.next(data) : this.generator.throw(error);
             }
         } catch (e: unknown) {
@@ -127,11 +187,11 @@ function run<T, R = void>(
     }
 }
 
-export const 
-    F_TRY = 1, 
+export const
+    F_TRY = 1,
     F_GUARD = 1 << 1
-    // F_EMIT = 1 << 2;
 export type {
+    Fn,
     Result,
     FutureCompatible,
     Co,
@@ -140,10 +200,11 @@ export type {
     Yieldable
 }
 export {
-    _Task, 
+    _Task,
     cancelWarning,
     run,
-    futureCompatibleToFuture, 
+    generatorToFuture,
+    futureCompatibleToFuture,
     yieldableToFuture,
     isGeneratorObject
 }

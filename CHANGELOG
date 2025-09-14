@@ -1,3 +1,8 @@
+## v0.3.4
+- feature: add `future.then`, making future await-compatible
+- feature: add `Symbol.asyncIterator` in AsyncGenerator and ParallelRunner
+- add `createFuture1(executor)` to provide a Promise-style future factory
+
 ## v0.3.3
 - remove: runner flag `F_EMIT`
 - fix bugs

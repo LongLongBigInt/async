@@ -1,3 +1,5 @@
+import type { Fn } from "./task.ts";
+
 export interface Future<T> {
     readonly name: string;
     readonly status: FutureStatus;
@@ -6,8 +8,9 @@ export interface Future<T> {
     subscribe(f: Subscription<T>): void;
     cancel(message?: string, value?: T): boolean;
     then<R>(
-        onSuccess?: (value: T) => R | Future<R>, 
-        onFailure?: (error: unknown) => R | Future<R>
+        onSuccess?: (value: T) => R | Future<R>,
+        onFailure?: (error: unknown) => R | Future<R>,
+        options?: { name?: string, cascade?: boolean }
     ): Future<R>
 }
 type FutureStatus = "pending" | "settled" | "aborted";
@@ -35,13 +38,6 @@ export class _Future<T> {
         this.subscriptions.length = 0;
     }
 
-    use(other: Future<T>) {
-        if (this.status !== "pending")
-            throw new Error("Call use on a finished future " + this.name);
-        other.subscribe((v, e) => {
-            e == null ? this.settle(v) : this.abort(e);
-        })
-    }
 
     settle(data?: T) {
         if (this.status !== "pending")
@@ -72,11 +68,7 @@ export class _Future<T> {
         });
     }
 
-    /**
-     * @deprecated
-     * use `future.cancelhandler = fn` instead
-     */
-    onCancel(f: CancelHandler<T>) {        
+    onCancel(f: CancelHandler<T>) {
         if (this.status !== "pending")
             throw new TypeError("Cannot add cancel handler to finished future " + this.name);
         this.cancelHandler = f;
@@ -105,7 +97,7 @@ export class _Future<T> {
         queueMicrotask(() => this.triggerSubscriptions());
         return true;
     }
-    
+
 }
 
 export class _FutureWrapper<T> implements Future<T> {
@@ -113,13 +105,13 @@ export class _FutureWrapper<T> implements Future<T> {
 
     #future: _Future<T>;
 
-    get name() { 
-        return this.#future.name || "[anonymous]"; 
+    get name() {
+        return this.#future.name || "[anonymous]";
     }
-    get status() { 
-        return this.#future.status; 
+    get status() {
+        return this.#future.status;
     }
-    get cancelable() { 
+    get cancelable() {
         return typeof this.#future.cancelHandler === "function";
     }
 
@@ -127,42 +119,15 @@ export class _FutureWrapper<T> implements Future<T> {
         this.#future = internalFuture;
     }
 
-    /* flat map, JS await compatible */
-    then<R>(
-        onSuccess?: (value: T) => R | Future<R>, 
-        onFailure?: (error: unknown) => R | Future<R>
-    ): Future<R> {
-        const future = new _Future<R>(`${this.name}.then`)
-        function helper(fn: Function, arg: unknown) {
-            try {
-                var ret = fn(arg);
-            } catch (e) {
-                future.abort(e ?? new Error);
-                return;
-            }
-            if (isFuture<R>(ret)) {
-                future.use(ret);
-            } else {
-                future.settle(ret)
-            }   
-        }
-        this.#future.subscribe((v, e) => {
-            if (e == null) {
-                if (typeof onSuccess !== "function") {
-                    future.settle(v as unknown as R);
-                } else {
-                    helper(onSuccess, v);
-                }
-            } else {
-                if (typeof onFailure !== "function") {
-                    future.abort(e);
-                } else {
-                    helper(onFailure, e);
-                }
-            }
-        })
-        return new _FutureWrapper(future);
-    }
+    /**
+     * flat map, making future await-compatible
+     * @interface implement later in `task.ts` to prevent dependency issues
+     */
+    declare then: <R>(
+        _onSuccess?: Fn<[T], R>,
+        _onFailure?: Fn<[unknown], R>,
+        _options?: { cascade?: boolean, name?: string }
+    ) => Future<R>
 
     mute() {
         this.#future.handled = true;
@@ -186,8 +151,7 @@ export function settled<T>(value: T): Future<T> {
 
 export function aborted<T>(error?: unknown): Future<T> {
     const _future = new _Future<T>;
-    _future.error = error;
-    _future.status = "aborted";
+    _future.abort(error);
     return new _FutureWrapper(_future);
 }
 
@@ -244,17 +208,16 @@ export function createFuture<T>(name?: string): {
 
 /**
  * Another way to create a future
- * 
  */
 export function createFuture1<T>(
-    fn: (
+    executor: (
         settle: (data?: T) => void,
         abort: (error?: unknown) => void,
     ) => CancelHandler<T> | void
 ) {
     const _future = new _Future<T>
-    _future.cancelHandler = fn(
-        v => _future.settle(v), 
+    _future.cancelHandler = executor(
+        v => _future.settle(v),
         e => _future.abort(e)
     ) as unknown as CancelHandler<T>
     return new _FutureWrapper(_future)
